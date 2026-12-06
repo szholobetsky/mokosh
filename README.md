@@ -60,33 +60,69 @@ Python 3.10+. Dependencies: gitpython, requests, beautifulsoup4, pyyaml, tqdm, F
 
 ```bash
 cd my-project                    # a git clone
-mokosh init                      # repository, branch, history since, tracker -> .mokosh/project.yaml
-mokosh ingest                    # [1/2] commits   [2/2] task keys + task details -> units.db
+mokosh init                      # repository, branch, history since, tracker -> .mokosh/<name>/project.yaml
+mokosh ingest                    # [1/2] commits   [2/2] task keys + task details -> .mokosh/<name>/units.db
 mokosh status                    # tasks, commits, how many are linked, date range
 ```
+
+A dataset lives in `.mokosh/<name>/` (project.yaml, units.db, ingest_state.yaml) — every tool of the
+pantheon keeps its data as `.<tool>/<name>/`. `<name>` is asked by `init` (default: the folder's name,
+or `--project NAME`). One folder may hold several datasets; then `ingest`, `status`, `clean` and
+`plaintext` need `--project NAME`. The paths in project.yaml are relative to the folder that holds
+`.mokosh/`.
 
 A month later, `mokosh ingest` again adds only the new commits and the tasks not fetched yet.
 
 The database is ready for the other tools:
 
 ```bash
-simargl index units units.db                              # semantic search over the tasks
-gamayun index --db units.db --repo . --project myproj     # statistical ontology
+simargl index units .mokosh/myproj/units.db                              # semantic search over the tasks
+gamayun index --db .mokosh/myproj/units.db --repo . --project myproj     # statistical ontology
 ```
 
 ---
+
+## Open it to the network
+
+By default `mokosh ui` listens on `127.0.0.1`: only this computer can open http://127.0.0.1:8093/.
+To let other devices open it (a phone, a teammate's laptop):
+
+```bash
+mokosh ui --bind 0.0.0.0
+```
+
+or once for every start, by hand in `~/.mokosh/config.json`:
+
+```json
+{"bind": "0.0.0.0"}
+```
+
+`--bind` wins over the file. No page can write `bind` — only a person editing the file. Then open
+`http://<this machine's IP>:8093/` on the other device. With no password every page warns where
+it is visible: set one with the lock button in the corner (HTTP Basic auth, kept in the same file
+as `auth_user` / `auth_pass`), or mark the network as private there.
+
+Whatever the address, requests are checked:
+
+- a `Host` that is not this machine gets 421 (the guard against DNS rebinding). An IP, `localhost`,
+  a name without a dot (`minipc`), `.local` / `.lan` and this computer's own name pass; a name of
+  yours with dots (a domain behind a proxy) goes into `"allowed_hosts": ["tools.example.org"]` in
+  the same file;
+- a browser request from another site gets 403; curl and the other tools pass.
+
+`--host` is never where a pantheon tool listens: where a tool has `--host`, it is the Ollama address.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `mokosh init` | Setup wizard; writes `.mokosh/project.yaml` |
-| `mokosh ingest [--phase git\|tasks] [--force]` | Commits, then task keys and task details; only what is new |
-| `mokosh status [DB]` | What the database holds |
+| `mokosh init [--project NAME]` | Setup wizard; writes `.mokosh/<NAME>/project.yaml` |
+| `mokosh ingest [--project NAME] [--phase git\|tasks] [--force]` | Commits, then task keys and task details; only what is new |
+| `mokosh status [DB] [--project NAME]` | What the database holds (default: this folder's dataset) |
 | `mokosh export DB --out DIR` | Tasks and commits as text files (see [Export](#export)) |
 | `mokosh plaintext DB [--dry-run]` | Convert tracker markup to plain text in a database from an older ingest |
 | `mokosh fixdiff DB --repo REPO` | Fix the diff direction in a database written by mokosh before 2026-10-10 (`ingest` does it on its own) |
-| `mokosh ui [--port 8093] [--host 0.0.0.0] [--root FOLDER]` | The web UI |
+| `mokosh ui [--port 8093] [--bind 0.0.0.0] [--root FOLDER]` | The web UI: 127.0.0.1 unless `--bind` or `"bind"` in `~/.mokosh/config.json` |
 
 `--force` links every commit to a task key again, for example after changing `commit_mask`.
 
@@ -171,7 +207,7 @@ Commit mask [Enter = bracketed]:
 An interrupted fetch therefore continues where it stopped. An empty answer from the tracker (404,
 no access, a rate limit, a wrong owner/repo) is not stored: the task is asked again next time, and
 if the first 20 tasks all come back empty the fetch stops and says which settings to check. What
-each run added is kept in `.mokosh/ingest_state.yaml`. History rewritten upstream (rebase, force
+each run added is kept in `.mokosh/<name>/ingest_state.yaml`. History rewritten upstream (rebase, force
 push) keeps the old commits and adds the new ones.
 
 ---
@@ -258,7 +294,7 @@ Questions, bug reports and suggestions go to its
 
 ## Part of the SIMARGL toolkit
 
-mokosh is one of ten tools that together form an **intellectual development support system**:
+mokosh is one of thirteen tools that together form an **intellectual development support system**:
 
 | Tool | Role |
 |---|---|
@@ -267,11 +303,14 @@ mokosh is one of ten tools that together form an **intellectual development supp
 | **[1bcoder](https://github.com/szholobetsky/1bcoder)** | AI coding assistant for small local models — surgical context management, agents, parallel inference, proc scripts |
 | **[yasna](https://github.com/szholobetsky/yasna)** | Session memory — indexes conversations from all AI agents so you can find what was discussed, when, and where |
 | **[radogast](https://github.com/szholobetsky/radogast)** | Context drift monitor — measures how far an AI agent's conversation has drifted from the original task |
-| **[vyrii](https://github.com/szholobetsky/vyrii)** | Local AI web UI — chat, translate, web research, RAG and file management in the browser (Flask; Gradio optional); powered by Ollama or any OpenAI-compatible backend |
+| **[vyrii](https://github.com/szholobetsky/vyrii)** | Local AI web UI — chat, translate, web research, RAG and file management in the browser (Flask); powered by Ollama or any OpenAI-compatible backend |
 | **[syryn](https://github.com/szholobetsky/syryn)** | Bluetooth identity beacon for headless devices — the device's IP is its Bluetooth name; hostname, mDNS and network interfaces on request |
 | **[alkonost](https://github.com/szholobetsky/alkonost)** | Browser cockpit for 1bcoder's flows — the `deepagent_*` spec pipeline (plan tree → specs → task board) and the glossary (build, browse, search), tuned for small local models |
 | **[gamayun](https://github.com/szholobetsky/gamayun)** | Statistical ontology without an LLM — builds triples of terms, identifiers, files and modules from task history or a folder of documents and code; every triple carries its significance test |
 | **[mokosh](https://github.com/szholobetsky/mokosh)** | Dataset gathering — commits of a git repository and the tasks of its tracker (Jira, GitHub, GitLab, YouTrack) in one SQLite database that the other tools read |
+| **[magura](https://github.com/szholobetsky/magura)** | The image of a term across the code, without a build — glossary term → code names → files; triangulation of simargl, gamayun, svitovyd, the glossary and boyan with each source's singles; a field traced through the layers |
+| **[boyan](https://github.com/szholobetsky/boyan)** | The project's own vocabulary — the names a project uses for its parts, learned from its files and task history without an LLM, and a translator (word2vec on the project) from anyone's words to those names and their files; magura's fifth, independent source |
+| **[khors](https://github.com/szholobetsky/khors)** | Markdown document editor inside vyrii and alkonost — write beside the chat, a small local model rewrites the selection or writes at the cursor (shown as a diff to accept), Save as md / ODT / ODP in a theme with formulas and diagrams as LibreOffice objects |
 
 - **simargl** finds the code related to a task by vector search over the task history (embeddings).
 - **svitovyd** answers: *how is the code structured and what depends on what?*
@@ -283,6 +322,9 @@ mokosh is one of ten tools that together form an **intellectual development supp
 - **alkonost** answers: *how do I turn one task description into a reviewed, working plan — and see the project's glossary — without a big model or a big context window?*
 - **gamayun** finds the code related to a task through an ontology of significant links between words, files and modules (no LLM).
 - **mokosh** prepares the initial dataset from version control and the issue tracker.
+- **magura** answers: *where does this business term live in the code, and which files do all the tools point to?*
+- **boyan** answers: *what does this project call the thing I am describing, and where does it live?*
+- **khors** answers: *how do I turn a chat, a plan or my notes into a document I can hand over — a text or slides — with a small model's help?*
 
 Together they cover the full development loop: gather the history, understand the codebase, find relevant history, work with AI locally, remember what was decided, and verify the context stays on target.
 

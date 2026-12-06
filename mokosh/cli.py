@@ -1,15 +1,19 @@
 """mokosh command line: gather the dataset.
 
-  mokosh init                                    # wizard: repository, branch, tracker -> .mokosh/project.yaml
-  mokosh ingest [--phase git|tasks] [--force]    # commits, then task references and task details;
+  mokosh init [--project NAME]                   # wizard: repository, branch, tracker -> .mokosh/<NAME>/project.yaml
+  mokosh ingest [--project NAME] [--phase git|tasks] [--force]   # commits, then task references and task details;
                                                  # run it again (e.g. monthly) to add only what is new
   mokosh plaintext <db> [--dry-run]              # tracker markup (Jira ADF, wiki) in TASK -> plain text
+  mokosh clean <db> [--dry-run] [--keep-code]    # GitHub/GitLab noise (templates, bots, code, links) out:
+                                                 # DESCRIPTION_CLEAN, COMMENTS_CLEAN beside the raw text
   mokosh export <db> [--join|--all|--task|--commits] [--level title|desc|comments] [--out DIR]
   mokosh status [<db>]                           # what the database holds
   mokosh fixdiff <db> --repo <repo>              # DIFF of an older mokosh (commit -> parent) the right way
-  mokosh ui [--port 8093] [--host 127.0.0.1]     # web UI: Setup form, ingest with its log, status
+  mokosh ui [--port 8093] [--bind 127.0.0.1]     # web UI: Setup form, ingest with its log, status
 
-The project settings and the resume checkpoint live in .mokosh/ (project.yaml, ingest_state.yaml).
+A dataset lives in <folder>/.mokosh/<name>/ (project.yaml, the database units.db, ingest_state.yaml) —
+the pantheon's rule: the tool's folder, one folder per project inside (layout.py). The paths in
+project.yaml are relative to <folder>. One folder may hold several datasets: name one with --project.
 A folder set up earlier with `simargl init` (.simargl/project.yaml) is used as it is: no new init,
 no ingest from scratch. Then: `simargl index units <db>`, `gamayun index --db <db>`.
 """
@@ -21,8 +25,8 @@ import os
 import sqlite3
 import sys
 
-STORE = ".mokosh"
-LEGACY_STORE = ".simargl"
+from . import layout
+from .layout import LEGACY_STORE, STORE  # noqa: F401  (kept for the readers that import them from here)
 
 
 def _yaml():
@@ -30,14 +34,12 @@ def _yaml():
     return yaml
 
 
-def resolve_store(store_dir: str | None) -> str:
-    """The folder with project.yaml: the one given, else .mokosh, else an earlier .simargl."""
+def resolve_store(store_dir: str | None, project: str | None = None) -> str:
+    """The dataset folder: the one given, else .mokosh/<project> of this folder (the only one when not
+    named), else an earlier .simargl."""
     if store_dir:
         return store_dir
-    if not os.path.isfile(os.path.join(STORE, "project.yaml")) and \
-            os.path.isfile(os.path.join(LEGACY_STORE, "project.yaml")):
-        return LEGACY_STORE
-    return STORE
+    return layout.resolve(".", project)
 
 
 def _resolve_env_token(value: str) -> str:
@@ -108,17 +110,22 @@ def _ask_mask(repo: str, branch: str, default: str, keys=None) -> str:
             print(f"  {e}")
 
 
-def run_init(store_dir: str = STORE, next_hint: str = "mokosh ingest"):
+def run_init(store_dir: str | None = None, next_hint: str = "mokosh ingest", project: str | None = None):
+    """store_dir: the dataset folder itself (an older caller); else .mokosh/<name>/ of this folder."""
+    print("\nmokosh init\n")
+    if store_dir:
+        name = layout.name_of(store_dir) if layout.is_store(store_dir) else os.path.basename(os.path.abspath(store_dir))
+    else:
+        default_name = layout.default_name(".")
+        name = project or input(f"Project name [{default_name}]: ").strip() or default_name
+        name = layout.check_name(name)
+        store_dir = layout.store_dir(".", name)
     yaml_path = os.path.join(store_dir, "project.yaml")
     if os.path.exists(yaml_path):
         ans = input(f"{yaml_path} already exists. Overwrite? [y/N]: ").strip().lower()
         if ans != "y":
             print("[cancelled]")
             return
-
-    print("\nmokosh init\n")
-    default_name = os.path.basename(os.path.abspath("."))
-    name = input(f"Project name [{default_name}]: ").strip() or default_name
     repo = input("Git repo path [. = current folder]: ").strip() or "."
     branch = input("Branch [main]: ").strip() or "main"
     since = input("Fetch history since (YYYY-MM-DD, Enter = full history): ").strip()
@@ -127,7 +134,8 @@ def run_init(store_dir: str = STORE, next_hint: str = "mokosh ingest"):
     tracker = input("Task tracker? [jira/github/youtrack/gitlab, Enter = none]: ").strip().lower() or "none"
 
     cfg: dict = {
-        "project": {"name": name, "db": "units.db"},
+        "project": {"name": name, "db": os.path.relpath(os.path.join(store_dir, layout.DB_FILE),
+                                                        layout.base_of(store_dir)).replace("\\", "/")},
         "git": {"repo": repo, "branch": branch},
         "ingest": {"batch_size": 100, "rate_limit_delay": 1.0},
     }
@@ -191,7 +199,7 @@ def run_init(store_dir: str = STORE, next_hint: str = "mokosh ingest"):
 
     print(f"\nCreated {yaml_path}")
     from .ui.server import remember                # mokosh ui lists the project from any folder
-    remember(os.path.dirname(os.path.abspath(store_dir)))
+    remember(os.path.abspath(store_dir))
     print(f"Mode: {'full (git + tasks)' if 'tasks' in cfg else 'commits-only'}")
     print(f"Next: {next_hint}")
 
@@ -209,8 +217,9 @@ def run_ingest(store_dir: str, phase: str | None = None, force: bool = False) ->
     if cfg is None:
         return None
 
-    db_path = cfg["project"]["db"]
-    git_cfg = cfg.get("git", {})
+    db_path = layout.abs_path(store_dir, cfg["project"]["db"])     # relative to the project folder
+    git_cfg = dict(cfg.get("git", {}))
+    git_cfg["repo"] = layout.abs_path(store_dir, git_cfg.get("repo") or ".")
     tasks_cfg = cfg.get("tasks")
     ingest_cfg = cfg.get("ingest", {})
     has_tasks = tasks_cfg is not None
@@ -293,6 +302,11 @@ def run_ingest(store_dir: str, phase: str | None = None, force: bool = False) ->
             print(f"      STOPPED: the tracker answered nothing for the first {f['empty']} tasks. "
                   f"Check {where} and the token in {os.path.join(store_dir, 'project.yaml')}, "
                   f"then run `mokosh ingest --phase tasks` again.")
+        # the words people wrote, beside the raw text (templates are learned from the whole corpus,
+        # so all tasks are cleaned again — a few seconds for thousands)
+        print("      Cleaning the task texts (templates, bot sections, code, links) -> *_CLEAN columns...")
+        from .clean import clean_db
+        clean_db(db_path, log=lambda m: print("      " + m))
     elif run_tasks and not has_tasks:
         print("[2/2] No task tracker configured — commits-only mode.")
     else:
@@ -308,6 +322,15 @@ def run_plaintext(db_path: str, dry_run: bool = False) -> bool:
         print(f"no such database: {db_path}")
         return False
     make_plain(db_path, dry_run=dry_run)
+    return True
+
+
+def run_clean(db_path: str, dry_run=False, keep_code=False, min_share=0.01) -> bool:
+    from .clean import clean_db
+    if not os.path.isfile(db_path):
+        print(f"no such database: {db_path}")
+        return False
+    clean_db(db_path, dry_run=dry_run, keep_code=keep_code, min_share=min_share)
     return True
 
 
@@ -357,17 +380,29 @@ def main(argv=None):
             pass
     p = argparse.ArgumentParser(prog="mokosh", description="Gather a task + commit dataset into SQLite")
     sub = p.add_subparsers(dest="cmd", required=True)
-    ini = sub.add_parser("init", help="wizard: repository, branch, tracker -> .mokosh/project.yaml")
-    ini.add_argument("--store-dir", default=STORE)
+    ini = sub.add_parser("init", help="wizard: repository, branch, tracker -> .mokosh/<name>/project.yaml")
+    ini.add_argument("--project", help="the dataset's name (default: asked; the folder's name)")
+    ini.add_argument("--store-dir", default=None, help="the dataset folder itself (default: .mokosh/<name>)")
     ing = sub.add_parser("ingest", help="commits, then task references and details; run it again "
                                         "to add only what is new (incremental, resumable)")
     ing.add_argument("--phase", choices=["git", "tasks"], default=None, help="run only one phase (default: both)")
     ing.add_argument("--force", action="store_true",
                      help="link every commit to a task key again, not only new ones (after changing commit_mask)")
-    ing.add_argument("--store-dir", default=None, help="default: .mokosh, or an earlier .simargl")
+    ing.add_argument("--project", help="the dataset (.mokosh/<name>); needed when the folder has several")
+    ing.add_argument("--store-dir", default=None, help="the dataset folder itself (default: .mokosh/<project>, "
+                                                       "or an earlier .simargl)")
     pt = sub.add_parser("plaintext", help="rewrite TASK title/description/comments as plain text")
-    pt.add_argument("db_path", nargs="?", default="units.db")
+    pt.add_argument("db_path", nargs="?", default=None, help="default: the database of this folder's dataset")
+    pt.add_argument("--project")
     pt.add_argument("--dry-run", action="store_true", help="only count what would change")
+    cl = sub.add_parser("clean", help="the words people wrote: templates, bot sections, code, links out "
+                                      "-> DESCRIPTION_CLEAN / COMMENTS_CLEAN (raw text kept)")
+    cl.add_argument("db_path", nargs="?", default=None, help="default: the database of this folder's dataset")
+    cl.add_argument("--project")
+    cl.add_argument("--dry-run", action="store_true", help="only show what would be taken out")
+    cl.add_argument("--keep-code", action="store_true", help="keep the lines of fenced code blocks")
+    cl.add_argument("--min-share", type=float, default=0.01,
+                    help="a line in at least this share of the tasks is a template's (default 0.01)")
     exp = sub.add_parser("export", help="TASK/COMMIT rows as flat text files (for a glossary or a folder index)")
     exp.add_argument("db_path")
     exp.add_argument("--out", required=True, help="output directory")
@@ -384,24 +419,46 @@ def main(argv=None):
     fx.add_argument("--repo", required=True, help="the git repository (its root commits are left as they are)")
     ui = sub.add_parser("ui", help="web UI (Flask): the Setup form, ingest with its log, status")
     ui.add_argument("--port", type=int, default=8093)
-    ui.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to open it to the network")
+    ui.add_argument("--bind", dest="bind", default=None, metavar="ADDR",
+                    help="where to listen: 127.0.0.1 = this computer only (default), 0.0.0.0 = the network; else \"bind\" in ~/.mokosh/config.json")
     ui.add_argument("--root", default=None, help="the folder to look for projects under (default: here)")
     st = sub.add_parser("status", help="what a dataset holds")
     st.add_argument("db_path", nargs="?", default=None, help="default: the db of the project in this folder")
+    st.add_argument("--project")
     st.add_argument("--store-dir", default=None)
     a = p.parse_args(argv)
 
+    def project_db():
+        """The database of this folder's dataset (or of the one named)."""
+        store = resolve_store(a.store_dir, a.project)
+        cfg = load_project(store)
+        if cfg is None:
+            sys.exit(1)
+        return layout.abs_path(store, cfg["project"]["db"])
+
+    try:
+        if a.cmd in ("plaintext", "clean") and not a.db_path:
+            a.db_path = project_db()
+    except ValueError as e:
+        sys.exit(f"mokosh: {e}")
     if a.cmd == "init":
-        run_init(a.store_dir)
+        try:
+            run_init(a.store_dir, project=a.project)
+        except ValueError as e:
+            sys.exit(f"mokosh: {e}")
     elif a.cmd == "ingest":
-        db_path = run_ingest(resolve_store(a.store_dir), a.phase, a.force)
+        try:
+            store = resolve_store(a.store_dir, a.project)
+        except ValueError as e:
+            sys.exit(f"mokosh: {e}")
+        db_path = run_ingest(store, a.phase, a.force)
         if db_path is None:
             sys.exit(1)
         print("\nIngest complete.")
         _next_steps(db_path)
     elif a.cmd == "ui":
         from .ui.server import serve
-        serve(host=a.host, port=a.port, start=a.root)
+        serve(host=a.bind, port=a.port, start=a.root)
     elif a.cmd == "fixdiff":
         from .db_manager import DatabaseManager
         from .git_connector import GitConnector
@@ -418,16 +475,19 @@ def main(argv=None):
     elif a.cmd == "plaintext":
         if not run_plaintext(a.db_path, a.dry_run):
             sys.exit(1)
+    elif a.cmd == "clean":
+        if not run_clean(a.db_path, a.dry_run, a.keep_code, a.min_share):
+            sys.exit(1)
     elif a.cmd == "export":
         m = "task" if a.task else "commits" if a.commits else "join" if a.join else "all"
         run_export(a.db_path, a.out, mode=m, level=a.level, diff_mode=a.diff_mode)
     elif a.cmd == "status":
         db_path = a.db_path
         if not db_path:
-            cfg = load_project(resolve_store(a.store_dir))
-            if cfg is None:
-                sys.exit(1)
-            db_path = cfg["project"]["db"]
+            try:
+                db_path = project_db()
+            except ValueError as e:
+                sys.exit(f"mokosh: {e}")
         if not os.path.isfile(db_path):
             print(f"no such database: {db_path}")
             sys.exit(1)

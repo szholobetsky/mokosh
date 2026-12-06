@@ -1,16 +1,18 @@
 """mokosh web UI — Flask API + static pages (mokosh/ui/webui, no build step). mokosh gathers the
 dataset; simargl, gamayun and svitovyd only read it, so the Setup form and the ingest live here.
 
-Start:  mokosh ui [--port 8093] [--host 127.0.0.1] [--root FOLDER]
+Start:  mokosh ui [--port 8093] [--bind 127.0.0.1] [--root FOLDER]
 
-A project is a folder with .mokosh/project.yaml (or an earlier .simargl/project.yaml): the folders
-under the one the UI was started in, and those remembered in ~/.mokosh/projects.json once opened or set
-up here (`mokosh init` remembers them too).
+A dataset is a folder <project folder>/.mokosh/<name>/ with project.yaml (layout.py; or an earlier
+.simargl/project.yaml): those under the folder the UI was started in, and those remembered in
+~/.mokosh/projects.json once opened or set up here (`mokosh init` remembers them too). In the API a
+dataset is named by its folder ("folder": <project folder>/.mokosh/<name>); a project folder holding
+one dataset is taken for it.
 
-  GET  /api/projects                         known project folders
-  POST /api/projects/open   {path}           remember a folder (the project or its .mokosh)
+  GET  /api/projects                         known datasets
+  POST /api/projects/open   {path}           remember a dataset (its folder, or a project folder: all of its)
   POST /api/mask_preview    {folder, repo, branch, mask, keys}   every commit mask tried on the last commits
-  POST /api/init            {folder, overwrite, form}            write .mokosh/project.yaml
+  POST /api/init            {folder, overwrite, form}            write <folder>/.mokosh/<form.name>/project.yaml
   POST /api/status          {folder}         project.yaml (tokens masked), ingest_state.yaml, what the db holds
   POST /api/ingest          {folder, phase, force}               mokosh ingest as a job -> {job}
   GET  /api/jobs/<id>                        {status, log, error}
@@ -18,6 +20,7 @@ up here (`mokosh init` remembers them too).
 from __future__ import annotations
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -25,14 +28,19 @@ import threading
 import traceback
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_file, send_from_directory
+
+from .. import layout
+from . import transfer
+from .netguard import Guard
 
 UI_DIR = Path(__file__).parent / "webui"
 HOME = Path(os.environ.get("MOKOSH_HOME") or Path.home() / ".mokosh")     # MOKOSH_HOME: for the tests
 REGISTRY = HOME / "projects.json"
-STORE = ".mokosh"
-LEGACY_STORE = ".simargl"
+STORE = layout.STORE
+LEGACY_STORE = layout.LEGACY_STORE
 SKIP = {".git", "node_modules", "venv", ".venv", "__pycache__", "build", "dist", "target", ".idea"}
 SECRET = ("token", "password", "secret")
 
@@ -50,7 +58,7 @@ def _registry() -> list:
 
 
 def remember(folder: str):
-    """Put a project folder first in ~/.mokosh/projects.json (mokosh init calls it too)."""
+    """Put a dataset folder (.mokosh/<name>) first in ~/.mokosh/projects.json (mokosh init calls it too)."""
     p = os.path.abspath(folder)
     rest = [x for x in _registry() if _same(x) != _same(p)]
     try:
@@ -66,19 +74,19 @@ def _same(path: str) -> str:
 
 
 def _folder_of(path: str) -> str:
-    """A project folder from what was typed: the folder itself, or its .mokosh / .simargl."""
-    p = os.path.normpath((path or "").strip().strip('"'))
-    if os.path.basename(p) in (STORE, LEGACY_STORE):
-        p = os.path.dirname(p)
-    return os.path.abspath(p)
+    """A project folder from what was typed: the folder itself, its .mokosh, or a dataset folder in it."""
+    p = os.path.abspath(os.path.normpath((path or "").strip().strip('"')))
+    if layout.is_store(p):
+        return layout.base_of(p)
+    if os.path.basename(p) == STORE:
+        return os.path.dirname(p)
+    return p
 
 
-def _store_of(folder: str) -> str | None:
-    """The folder's settings folder: .mokosh, else an earlier .simargl (as `mokosh ingest` picks)."""
-    for name in (STORE, LEGACY_STORE):
-        if os.path.isfile(os.path.join(folder, name, "project.yaml")):
-            return os.path.join(folder, name)
-    return None
+def _stores(path: str) -> list:
+    """The datasets a remembered / found path stands for: itself, or every one of a project folder."""
+    p = os.path.abspath(path)
+    return [p] if layout.is_store(p) else layout.stores_in(p)
 
 
 def _discover(start, max_depth=4) -> list:
@@ -89,8 +97,7 @@ def _discover(start, max_depth=4) -> list:
     for dirpath, dirnames, _ in os.walk(start):
         if len(Path(dirpath).parts) - base >= max_depth:
             dirnames[:] = []
-        if _store_of(dirpath):
-            out.append(dirpath)
+        out += layout.stores_in(dirpath)
         dirnames[:] = [d for d in dirnames if d not in SKIP and not d.startswith(".")]
     return out
 
@@ -118,21 +125,40 @@ def _yaml_text(path, mask=True):
     return yaml.dump(hide(_yaml(path)), default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 
-def _describe(folder):
-    store = _store_of(folder)
-    cfg = _yaml(os.path.join(store, "project.yaml")) if store else {}
-    db = ((cfg.get("project") or {}).get("db")) or ""
-    db_abs = db if not db or os.path.isabs(db) else os.path.join(folder, db)
-    return {"folder": folder, "name": (cfg.get("project") or {}).get("name") or os.path.basename(folder),
-            "store": store or "", "db": db_abs, "db_exists": bool(db_abs) and os.path.isfile(db_abs),
+def _describe(store):
+    """A dataset: "folder" = its own folder (the page's id for it), "base" = the project folder."""
+    cfg = _yaml(os.path.join(store, "project.yaml"))
+    db_abs = layout.abs_path(store, ((cfg.get("project") or {}).get("db")) or "")
+    return {"folder": store, "store": store, "base": layout.base_of(store), "dataset": layout.name_of(store),
+            "name": (cfg.get("project") or {}).get("name") or layout.name_of(store),
+            "db": db_abs, "db_exists": bool(db_abs) and os.path.isfile(db_abs),
             "tracker": (cfg.get("tasks") or {}).get("source", "")}
 
 
 def _folder_arg(b) -> str:
+    """A project folder (for Setup and the mask preview)."""
     f = _folder_of(b.get("folder") or "")
     if not os.path.isdir(f):
         raise ValueError(f"not a folder: {f}")
     return f
+
+
+def _store_arg(b) -> str:
+    """A dataset folder: the one given, or the only one of a project folder (else a ValueError naming them)."""
+    p = (b.get("folder") or "").strip()
+    if not p:
+        raise ValueError("choose a dataset first")
+    return layout.resolve(p, (b.get("project") or "").strip() or None)
+
+
+def _known():
+    seen, out = set(), []
+    for f in _registry() + _discover(_start):
+        for st in _stores(f):
+            if _same(st) not in seen:
+                seen.add(_same(st))
+                out.append(_describe(st))
+    return out
 
 
 # ── jobs ─────────────────────────────────────────────────────────────────────
@@ -170,6 +196,7 @@ def _cli_job(args, cwd):
 
 def create_app():
     app = Flask(__name__, static_folder=None)
+    Guard("mokosh", lambda: HOME).install(app)      # password + network warning
 
     @app.errorhandler(ValueError)
     @app.errorhandler(FileNotFoundError)
@@ -186,21 +213,17 @@ def create_app():
 
     @app.get("/api/projects")
     def projects():
-        seen, out = set(), []
-        for f in _registry() + _discover(_start):
-            a = os.path.abspath(f)
-            if _same(a) not in seen and os.path.isdir(a) and _store_of(a):
-                seen.add(_same(a))
-                out.append(_describe(a))
-        return jsonify({"projects": out, "start": _start or ""})
+        return jsonify({"projects": _known(), "start": _start or ""})
 
     @app.post("/api/projects/open")
     def open_project():
-        f = _folder_arg({"folder": (request.get_json(silent=True) or {}).get("path", "")})
-        if not _store_of(f):
-            raise ValueError(f"no .mokosh/project.yaml in {f} — fill in the Setup page for it")
-        remember(f)
-        return jsonify(_describe(f))
+        p = os.path.abspath(((request.get_json(silent=True) or {}).get("path") or "").strip().strip('"'))
+        found = _stores(p) or _stores(_folder_of(p))
+        if not found:
+            raise ValueError(f"no dataset (.mokosh/<name>/project.yaml) in {p} — fill in the Setup page for it")
+        for st in reversed(found):
+            remember(st)
+        return jsonify(_describe(found[0]))
 
     @app.post("/api/mask_preview")
     def mask_preview():
@@ -228,12 +251,16 @@ def create_app():
         from ..trackers.github import parse_repo_url
         b = request.get_json(silent=True) or {}
         folder = _folder_arg(b)
-        store = os.path.join(folder, STORE)
+        f = {k: (str(v).strip() if v is not None else "") for k, v in (b.get("form") or {}).items()}
+        name = layout.check_name(f.get("name") or layout.default_name(folder))
+        store = layout.store_dir(folder, name)                    # <folder>/.mokosh/<name>
         path = os.path.join(store, "project.yaml")
         if os.path.isfile(path) and not b.get("overwrite"):
-            raise ValueError("project.yaml already exists here — tick 'overwrite' to replace it")
-        f = {k: (str(v).strip() if v is not None else "") for k, v in (b.get("form") or {}).items()}
-        cfg = {"project": {"name": f.get("name") or os.path.basename(folder), "db": f.get("db") or "units.db"},
+            raise ValueError(f"{os.path.join(STORE, name, 'project.yaml')} already exists — tick 'overwrite' to replace it")
+        dbfile = f.get("db") or layout.DB_FILE
+        if not os.path.isabs(dbfile):                             # the database inside the dataset's folder
+            dbfile = "/".join((STORE, name, os.path.basename(dbfile)))
+        cfg = {"project": {"name": name, "db": dbfile},
                "git": {"repo": f.get("repo") or ".", "branch": f.get("branch") or "main"},
                "ingest": {"batch_size": 100, "rate_limit_delay": 1.0}}
         if f.get("since"):
@@ -262,17 +289,14 @@ def create_app():
         os.makedirs(store, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             yaml.dump(cfg, fh, default_flow_style=False, allow_unicode=True, sort_keys=False)
-        remember(folder)
-        return jsonify({"folder": folder, "store": store, "yaml": _yaml_text(path), "notes": notes,
+        remember(store)
+        return jsonify({"folder": store, "base": folder, "store": store, "yaml": _yaml_text(path), "notes": notes,
                         "mode": "tasks" if "tasks" in cfg else "commits"})
 
     @app.post("/api/status")
     def status():
         b = request.get_json(silent=True) or {}
-        folder = _folder_arg(b)
-        d = _describe(folder)
-        if not d["store"]:
-            raise ValueError(f"no .mokosh/project.yaml in {folder}")
+        d = _describe(_store_arg(b))
         out = {**d, "yaml": _yaml_text(os.path.join(d["store"], "project.yaml")),
                "state": _yaml_text(os.path.join(d["store"], "ingest_state.yaml"), mask=False)}
         if d["db_exists"]:
@@ -283,17 +307,73 @@ def create_app():
     @app.post("/api/ingest")
     def ingest():
         b = request.get_json(silent=True) or {}
-        folder = _folder_arg(b)
-        store = _store_of(folder)
-        if not store:
-            raise ValueError(f"no .mokosh/project.yaml in {folder} — fill in the Setup page first")
+        store = _store_arg(b)
+        folder = layout.base_of(store)                            # the paths of project.yaml are relative to it
         args = ["ingest", "--store-dir", store]
         if b.get("phase") in ("git", "tasks"):
             args += ["--phase", b["phase"]]
         if b.get("force"):
             args.append("--force")
-        remember(folder)
+        remember(store)
         return jsonify({"job": _cli_job(args, folder)})
+
+    # ── Export tab (transfer.py): the dataset (db + project.yaml without secrets) as a zip ──
+    @app.get("/api/download")
+    def download():
+        import tempfile
+        import zipfile
+        import yaml
+        store = _store_arg({"folder": request.args.get("folder", "")})
+        d = next((x for x in _known() if _same(x["store"]) == _same(store)), None)
+        if not d or not d["db_exists"]:
+            raise FileNotFoundError(f"no dataset (task database) in {store}")
+        cfg = _yaml(os.path.join(d["store"], "project.yaml"))
+
+        def clean(x):          # tokens and passwords never leave the machine (an ${ENV} reference may)
+            if isinstance(x, dict):
+                return {k: clean(v) for k, v in x.items()
+                        if not (any(w in str(k).lower() for w in SECRET) and v and not str(v).startswith("${"))}
+            if isinstance(x, list):
+                return [clean(v) for v in x]
+            return x
+        cfg = clean(cfg)
+        dbname = os.path.basename(d["db"])
+        name = transfer.safe_name(re.sub(r"[^A-Za-z0-9._-]", "_", d["dataset"]) or "dataset", "name")
+        cfg.setdefault("project", {})["db"] = dbname          # the import puts it back as .mokosh/<name>/<db>
+        tmp = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:     # <name>/project.yaml, <name>/<db>
+            zf.writestr(f"{name}/project.yaml", yaml.dump(cfg, default_flow_style=False, allow_unicode=True,
+                                                          sort_keys=False))
+            zf.write(d["db"], arcname=f"{name}/{dbname}")
+        tmp.seek(0)
+        return send_file(tmp, as_attachment=True, download_name=f"{name}.mokosh.zip", mimetype="application/zip")
+
+    def _transfer_list():
+        items = [{"label": d["name"], "detail": f"{os.path.getsize(d['db']) // (1024 * 1024)} MB · {d['db']}",
+                  "url": f"/api/download?folder={quote(d['folder'])}"} for d in _known() if d["db_exists"]]
+        return {"items": items, "note": "tokens and passwords of project.yaml are left out of the zip",
+                "targets": [{"value": "start", "label": f"{_start}{os.sep}{STORE}{os.sep}<name>"}]}
+
+    def _transfer_import(data, filename, target, name):
+        if not _start:
+            raise ValueError("the UI has no start folder")
+        top = transfer.top_folder(data)
+        if not top:
+            raise ValueError("the zip should hold one dataset folder (as Export makes it)")
+        import yaml
+        name = layout.check_name(transfer.safe_name(name or top, "name"))
+        dest = Path(transfer.inside(_start, os.path.join(STORE, name)))       # <start>/.mokosh/<name>
+        transfer.unpack(data, dest, strip_top=top, require=("project.yaml",))   # refuses an existing one
+        cfg = _yaml(str(dest / "project.yaml"))
+        db = os.path.basename(str((cfg.get("project") or {}).get("db") or layout.DB_FILE))
+        cfg.setdefault("project", {})["db"] = f"{STORE}/{name}/{db}"          # relative to the start folder
+        cfg.setdefault("git", {})["repo"] = "."                                # the repository is not in the zip
+        (dest / "project.yaml").write_text(yaml.dump(cfg, default_flow_style=False, allow_unicode=True,
+                                                     sort_keys=False), encoding="utf-8")
+        remember(str(dest))
+        return {"path": str(dest)}
+
+    transfer.install(app, "mokosh", _transfer_list, _transfer_import)
 
     @app.get("/api/jobs/<jid>")
     def job(jid):
@@ -305,11 +385,16 @@ def create_app():
     return app
 
 
-def serve(host="127.0.0.1", port=8093, start=None):
+def serve(host=None, port=8093, start=None):
+    """host: --bind; None = "bind" in ~/.mokosh/config.json, else 127.0.0.1."""
     global _start
+    host = Guard("mokosh", lambda: HOME).bind(host)
     _start = os.path.abspath(start or os.getcwd())
-    if _store_of(_start):
-        remember(_start)
+    for st in reversed(layout.stores_in(_start)):
+        remember(st)
     from waitress import serve as waitress_serve
     print(f"mokosh UI: http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{port}/")
-    waitress_serve(create_app(), host=host, port=port, threads=8)
+    app = create_app()
+    app.config["NETGUARD_BIND"] = host
+    Guard("mokosh", lambda: HOME).startup_note(host, port)
+    waitress_serve(app, host=host, port=port, threads=8)

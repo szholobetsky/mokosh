@@ -61,7 +61,7 @@ function renderProjects() {
   let keep = $('project').value;
   if (!keep) { try { keep = localStorage.getItem('mokosh-project') || ''; } catch {} }
   $('project').innerHTML = `<option value="">${esc(t('select_project'))}</option>` +
-    projects.map(p => `<option value="${esc(p.folder)}">${esc(p.name)}</option>`).join('');
+    projects.map(p => `<option value="${esc(p.folder)}">${esc(p.name)} — ${esc(p.base)}</option>`).join('');
   $('project').value = projects.some(p => p.folder === keep) ? keep : (projects.length === 1 ? projects[0].folder : '');
   renderScope();
 }
@@ -69,7 +69,7 @@ function renderScope() {
   const p = info();
   try { localStorage.setItem('mokosh-project', folder()); } catch {}
   $('scope').innerHTML = p ? `<code>${esc(p.folder)}</code> · ${esc(p.tracker || 'git')} · ${p.db_exists ? `<code>${esc(p.db)}</code>` : esc(t('no_db'))}` : '';
-  if (!$('n-folder').value || projects.some(x => x.folder === $('n-folder').value)) $('n-folder').value = p ? p.folder : startDir;
+  if (!$('n-folder').value || projects.some(x => x.base === $('n-folder').value)) $('n-folder').value = p ? p.base : startDir;   // Setup asks the project folder; the dataset is .mokosh/<name> in it
 }
 $('project').onchange = () => { renderScope(); lastMasks = null; if (!$('n-maskbox').hidden) tryMasks(); };
 $('refresh').onclick = () => loadProjects().catch(e => { $('scope').innerHTML = errHtml(e); });

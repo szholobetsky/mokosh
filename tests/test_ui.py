@@ -52,15 +52,23 @@ def test_setup_writes_mokosh_project_yaml(app, tmp_path):
     assert bad.status_code == 400 and "missed repo name" in bad.get_json()["error"]
     r = app.post("/api/init", json={"folder": str(repo), "form": {"tracker": "github", "gh_url": "https://github.com/o/r",
                                                                    "gh_token": "SECRET123", "mask": "generic"}}).get_json()
-    raw = (repo / ".mokosh" / "project.yaml").read_text(encoding="utf-8")
-    assert r["store"] == os.path.join(str(repo), ".mokosh")
+    raw = (repo / ".mokosh" / "proj" / "project.yaml").read_text(encoding="utf-8")     # .mokosh/<name>/
+    assert r["store"] == os.path.join(str(repo), ".mokosh", "proj") and "db: .mokosh/proj/units.db" in raw
+    assert not (repo / ".mokosh" / "project.yaml").exists()
     assert "SECRET123" not in raw and "${GITHUB_TOKEN}" in raw and "github_owner: o" in raw and "commit_mask: generic" in raw
     assert app.post("/api/init", json={"folder": str(repo), "form": {}}).status_code == 400      # no silent overwrite
     j = app.post("/api/init", json={"folder": str(repo), "overwrite": True, "form": {
         "tracker": "jira", "jira_url": "https://x", "jira_project": "FLINK", "mask": "regex-key"}}).get_json()
     assert "commit_mask: regex-key" in j["yaml"] and "jira_connector: api" in j["yaml"]
     listed = app.get("/api/projects").get_json()["projects"]
-    assert [p["folder"] for p in listed] == [str(repo)] and listed[0]["tracker"] == "jira"
+    assert [p["folder"] for p in listed] == [str(repo / ".mokosh" / "proj")] and listed[0]["tracker"] == "jira"
+    assert listed[0]["base"] == str(repo)
+    # a second dataset in the same folder: both listed, a bare folder is then ambiguous
+    app.post("/api/init", json={"folder": str(repo), "form": {"name": "other", "tracker": "none"}})
+    assert sorted(p["dataset"] for p in app.get("/api/projects").get_json()["projects"]) == ["other", "proj"]
+    err = app.post("/api/status", json={"folder": str(repo)}).get_json()["error"]
+    assert "2 datasets" in err and "other" in err
+    assert app.post("/api/status", json={"folder": str(repo), "project": "other"}).status_code == 200
 
 
 def test_ingest_runs_as_a_job_and_status_reads_the_db(app, tmp_path):
@@ -75,4 +83,5 @@ def test_ingest_runs_as_a_job_and_status_reads_the_db(app, tmp_path):
     assert j["status"] == "done", j
     s = app.post("/api/status", json={"folder": str(repo)}).get_json()
     assert s["db_exists"] and s["stats"]["commits"] == 3 and "git:" in s["state"]
+    assert (repo / ".mokosh" / "proj" / "units.db").is_file() and not (repo / "units.db").exists()
     assert app.post("/api/ingest", json={"folder": str(tmp_path)}).status_code == 400            # no project.yaml there

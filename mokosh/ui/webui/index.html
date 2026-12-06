@@ -32,6 +32,7 @@
     <button class="tab active" data-tab="setup" data-i18n="tab_setup">Setup</button>
     <button class="tab" data-tab="ingest" data-i18n="tab_ingest">Ingest</button>
     <button class="tab" data-tab="status" data-i18n="tab_status">Status</button>
+    <button class="tab" data-tab="export" data-i18n="tab_export">Export</button>
   </nav>
   <select id="project" data-i18n-title="project_title"></select>
   <select id="theme" data-i18n-title="theme_title"></select>
@@ -113,8 +114,12 @@
     <div class="row"><button id="st-go" class="primary" data-i18n="show">Show</button><span id="st-status" class="dim"></span></div>
     <div id="st-out"></div>
   </section>
+  <!-- EXPORT: drawn by /transfer.js (transfer.py) -->
+  <section id="tab-export" class="panel"><div id="transfer"></div></section>
 </main>
 <script>applyLang();</script>
 <script src="/ui/app.js"></script>
+<script src="/transfer.js" defer></script>
+<script src="/netguard.js" defer></script>  <!-- password + network warning (netguard.py) -->
 </body>
 </html>

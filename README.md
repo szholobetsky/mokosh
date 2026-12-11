@@ -294,7 +294,7 @@ Questions, bug reports and suggestions go to its
 
 ## Part of the SIMARGL toolkit
 
-mokosh is one of thirteen tools that together form an **intellectual development support system**:
+mokosh is one of fourteen tools that together form an **intellectual development support system**:
 
 | Tool | Role |
 |---|---|
@@ -311,6 +311,7 @@ mokosh is one of thirteen tools that together form an **intellectual development
 | **[magura](https://github.com/szholobetsky/magura)** | The image of a term across the code, without a build — glossary term → code names → files; triangulation of simargl, gamayun, svitovyd, the glossary and boyan with each source's singles; a field traced through the layers |
 | **[boyan](https://github.com/szholobetsky/boyan)** | The project's own vocabulary — the names a project uses for its parts, learned from its files and task history without an LLM, and a translator (word2vec on the project) from anyone's words to those names and their files; magura's fifth, independent source |
 | **[khors](https://github.com/szholobetsky/khors)** | Markdown document editor inside vyrii and alkonost — write beside the chat, a small local model rewrites the selection or writes at the cursor (shown as a diff to accept), Save as md / ODT / ODP in a theme with formulas and diagrams as LibreOffice objects |
+| **[panteon](https://github.com/szholobetsky/panteon)** | The pantheon in one install — `pip install panteon` (Linux: `pipx install --include-deps panteon`) brings every tool; `panteon status` / `update` find every copy on the computer and update each the way it was installed; `panteon doctor` checks Python, PATH, Ollama's models by class and the autostart of vyrii and syryn |
 
 - **simargl** finds the code related to a task by vector search over the task history (embeddings).
 - **svitovyd** answers: *how is the code structured and what depends on what?*
@@ -325,6 +326,7 @@ mokosh is one of thirteen tools that together form an **intellectual development
 - **magura** answers: *where does this business term live in the code, and which files do all the tools point to?*
 - **boyan** answers: *what does this project call the thing I am describing, and where does it live?*
 - **khors** answers: *how do I turn a chat, a plan or my notes into a document I can hand over — a text or slides — with a small model's help?*
+- **panteon** answers: *how do I install, update and check all of this in one go?*
 
 Together they cover the full development loop: gather the history, understand the codebase, find relevant history, work with AI locally, remember what was decided, and verify the context stays on target.
 
